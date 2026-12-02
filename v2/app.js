@@ -441,6 +441,18 @@ document.addEventListener('DOMContentLoaded', () => {
   let selectedSectorId = null;
   let searchMarker = null;
 
+  function createSearchResultMarker(lat, lng) {
+    const icon = L.divIcon({
+      className: 'search-result-marker',
+      html: '<svg xmlns="http://www.w3.org/2000/svg" width="38" height="48" viewBox="0 0 38 48"><path d="M19 2C9.6 2 2 9.6 2 19c0 12.4 17 27 17 27s17-14.6 17-27C36 9.6 28.4 2 19 2Z" fill="#d93025" stroke="#fff" stroke-width="2.5"/><circle cx="19" cy="19" r="6" fill="#fff"/></svg>',
+      iconSize: [38, 48],
+      iconAnchor: [19, 47],
+      popupAnchor: [0, -43]
+    });
+
+    return L.marker([lat, lng], { icon, zIndexOffset: 1000 }).addTo(map);
+  }
+
   SECTORS.forEach(sector => {
     const polygon = L.polygon(sector.polygon, {
       color: sector.color,
@@ -501,20 +513,42 @@ document.addEventListener('DOMContentLoaded', () => {
   // 5C. GOOGLE MAPS PLATFORM GEODATA & PERUVIAN ADDRESS FORMATTING
   // ──────────────────────────────────────────────────────────────────────────
 
+  const GOOGLE_API_DISABLED = true;
   let googleGeocoder = null;
+  let googleGeocoderPromise = null;
   let googleAutocompleteService = null;
+  let googlePlacesService = null;
 
   function initGoogleMapsServices() {
+    if (GOOGLE_API_DISABLED) return;
     if (window.google && window.google.maps) {
-      if (!googleGeocoder && window.google.maps.Geocoder) {
-        googleGeocoder = new google.maps.Geocoder();
-        console.log('✅ Google Geocoder initialized');
-      }
       if (!googleAutocompleteService && window.google.maps.places && window.google.maps.places.AutocompleteService) {
         googleAutocompleteService = new google.maps.places.AutocompleteService();
         console.log('✅ Google Places AutocompleteService initialized');
       }
     }
+  }
+
+  async function getGoogleGeocoder() {
+    if (GOOGLE_API_DISABLED) return null;
+    if (googleGeocoder) return googleGeocoder;
+    if (!window.google?.maps?.importLibrary) return null;
+
+    if (!googleGeocoderPromise) {
+      googleGeocoderPromise = window.google.maps.importLibrary('geocoding')
+        .then(({ Geocoder }) => {
+          googleGeocoder = new Geocoder();
+          console.log('✅ Google Geocoding library initialized');
+          return googleGeocoder;
+        })
+        .catch(error => {
+          googleGeocoderPromise = null;
+          console.error('Google Geocoding library failed to load:', error);
+          return null;
+        });
+    }
+
+    return googleGeocoderPromise;
   }
 
   // Initialize immediately or on load
@@ -706,8 +740,40 @@ document.addEventListener('DOMContentLoaded', () => {
     return inside;
   }
 
-  function findSectorForPoint(lat, lng) {
-    return SECTORS.find(s => isPointInPolygon([lat, lng], s.polygon)) || null;
+  function distToSegmentSquared(p, v, w) {
+    const l2 = (v[0] - w[0])**2 + (v[1] - w[1])**2;
+    if (l2 === 0) return (p[0] - v[0])**2 + (p[1] - v[1])**2;
+    let t = ((p[0] - v[0]) * (w[0] - v[0]) + (p[1] - v[1]) * (w[1] - v[1])) / l2;
+    t = Math.max(0, Math.min(1, t));
+    return (p[0] - (v[0] + t * (w[0] - v[0])))**2 + (p[1] - (v[1] + t * (w[1] - v[1])))**2;
+  }
+
+  function distToPolygon(pt, poly) {
+    let minDist = Infinity;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const d = distToSegmentSquared(pt, poly[i], poly[j]);
+      if (d < minDist) minDist = d;
+    }
+    return Math.sqrt(minDist);
+  }
+
+  function findSectorForPoint(lat, lng, bufferMeters = 40) {
+    const exact = SECTORS.find(s => isPointInPolygon([lat, lng], s.polygon));
+    if (exact) return exact;
+
+    const bufferDeg = bufferMeters / 111000;
+    let closestSector = null;
+    let minDist = Infinity;
+    for (const s of SECTORS) {
+      if (s.polygon) {
+        const d = distToPolygon([lat, lng], s.polygon);
+        if (d <= bufferDeg && d < minDist) {
+          minDist = d;
+          closestSector = s;
+        }
+      }
+    }
+    return closestSector;
   }
 
   /**
@@ -1581,18 +1647,30 @@ document.addEventListener('DOMContentLoaded', () => {
   // ─── MOTOR GOOGLE GEOCODING (SDK OFICIAL + CACHÉ DE MEMORIA ANTI-CUOTA) ───
   const googleGeocodeCache = new Map();
 
-  // ─── CACHÉ PERSISTENTE DE DIRECCIONES (localStorage) ───
+  // ─── CACHÉ PERSISTENTE DE DIRECCIONES (localStorage v3 - 100% Google) ───
   // Sobrevive cierres de pestaña y reinicios del celular.
-  // Cada dirección geocodificada se guarda para siempre.
-  const CACHE_KEY = 'surquillo_address_cache_v2';
+  // Solo se guardan direcciones verificadas por Google Geocoding Oficial.
+  const CACHE_KEY = 'surquillo_address_cache_v3';
   let persistentCache = {};
 
   function loadPersistentCache() {
     try {
+      // Purgar versiones antiguas contaminadas con aproximaciones de Photon/OSM
+      try {
+        localStorage.removeItem('surquillo_address_cache_v1');
+        localStorage.removeItem('surquillo_address_cache_v2');
+      } catch (_) {}
+
       const raw = localStorage.getItem(CACHE_KEY);
       if (raw) {
-        persistentCache = JSON.parse(raw);
-        console.log(`📦 Caché local cargado: ${Object.keys(persistentCache).length} direcciones conocidas`);
+        const parsed = JSON.parse(raw);
+        persistentCache = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v && v.lat && v.lng && v.address && !v.address.toLowerCase().includes('republic of panama')) {
+            persistentCache[k] = v;
+          }
+        }
+        console.log(`📦 Caché local v3 cargado: ${Object.keys(persistentCache).length} direcciones verificadas`);
       }
     } catch (e) {
       console.warn('Error cargando caché local:', e);
@@ -1605,25 +1683,25 @@ document.addEventListener('DOMContentLoaded', () => {
       localStorage.setItem(CACHE_KEY, JSON.stringify(persistentCache));
     } catch (e) {
       console.warn('Error guardando caché local:', e);
-      // If storage is full, clear old entries
       if (e.name === 'QuotaExceededError') {
         const keys = Object.keys(persistentCache);
-        const toRemove = Math.floor(keys.length * 0.3); // Remove oldest 30%
+        const toRemove = Math.floor(keys.length * 0.3);
         keys.slice(0, toRemove).forEach(k => delete persistentCache[k]);
         try {
           localStorage.setItem(CACHE_KEY, JSON.stringify(persistentCache));
-        } catch (_) { /* silently fail */ }
+        } catch (_) {}
       }
     }
   }
 
   function cacheAddress(query, lat, lng, address, sectorId) {
+    if (!query || !address || !sectorId) return;
+    if (address.toLowerCase().includes('republic of panama')) return;
     const key = query.toLowerCase().trim();
-    persistentCache[key] = { lat, lng, address, sectorId, ts: Date.now() };
-    // Also cache by the cleaned address for reverse lookups
+    persistentCache[key] = { lat, lng, address, sectorId, ts: Date.now(), source: 'google' };
     const addrKey = address.toLowerCase().trim();
     if (addrKey !== key) {
-      persistentCache[addrKey] = { lat, lng, address, sectorId, ts: Date.now() };
+      persistentCache[addrKey] = { lat, lng, address, sectorId, ts: Date.now(), source: 'google' };
     }
     savePersistentCache();
   }
@@ -1642,15 +1720,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Load cache on startup
   loadPersistentCache();
-
-  // Pre-warm the in-memory Google cache from persistent cache
-  for (const [key, entry] of Object.entries(persistentCache)) {
-    const fullKey = `${key}, surquillo, lima, peru`;
-    if (!googleGeocodeCache.has(fullKey)) {
-      // Mark as known so geocodeWithGoogle can skip API call
-      googleGeocodeCache.set(fullKey, 'CACHED_LOCAL');
-    }
-  }
 
   // ─── MODO COCHERA / CLASIFICACIÓN RÁPIDA (800 paquetes/día) ───
   let isRapidModeActive = localStorage.getItem('surquillo_rapid_mode') === 'true';
@@ -1751,49 +1820,72 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
 
-  function getGoogleGeocoder() {
-    if (!googleGeocoder && window.google && window.google.maps && window.google.maps.Geocoder) {
-      googleGeocoder = new google.maps.Geocoder();
+  async function geocodeSingleGoogle(req) {
+    if (GOOGLE_API_DISABLED) return null;
+    const geocoder = await getGoogleGeocoder();
+    if (!geocoder) return null;
+
+    try {
+      const response = await geocoder.geocode(req);
+      return response?.results?.length ? response.results : null;
+    } catch (error) {
+      console.warn('Google Geocoder request failed:', error);
+      return null;
     }
-    return googleGeocoder;
   }
 
-  function geocodeWithGoogle(query, district) {
-    return new Promise((resolve) => {
-      const fullQuery = `${query}, ${district}, Lima, Peru`;
-      const cacheKey = fullQuery.toLowerCase().trim();
-      if (googleGeocodeCache.has(cacheKey)) {
-        return resolve(googleGeocodeCache.get(cacheKey));
-      }
+  async function geocodeWithGoogle(query, district) {
+    if (GOOGLE_API_DISABLED) return null;
+    const cacheKey = `${query.toLowerCase().trim()}, ${district.toLowerCase().trim()}`;
+    if (googleGeocodeCache.has(cacheKey)) {
+      return googleGeocodeCache.get(cacheKey);
+    }
 
-      const geocoder = getGoogleGeocoder();
-      if (!geocoder) {
-        return resolve(null);
-      }
+    const cleanQuery = cleanAddressForSearch(query);
 
-      geocoder.geocode({
-        address: fullQuery,
-        componentRestrictions: { country: 'PE' }
-      }, (results, status) => {
-        if (status === 'OK' && results && results.length > 0) {
-          googleGeocodeCache.set(cacheKey, results);
-          resolve(results);
-        } else {
-          if (status !== 'ZERO_RESULTS') {
-            console.warn('Google Geocode status:', status);
-          }
-          resolve(null);
-        }
-      });
+    // Intento 1: Dirección completa con distrito
+    let results = await geocodeSingleGoogle({
+      address: `${query}, ${district}, Lima, Peru`,
+      componentRestrictions: { country: 'PE' }
     });
+
+    // Intento 2: Dirección limpia (sin dpto/piso) con distrito
+    if ((!results || results.length === 0) && cleanQuery && cleanQuery !== query) {
+      results = await geocodeSingleGoogle({
+        address: `${cleanQuery}, ${district}, Lima, Peru`,
+        componentRestrictions: { country: 'PE' }
+      });
+    }
+
+    // Intento 3: Búsqueda en Lima con sesgo espacial hacia Surquillo
+    if (!results || results.length === 0) {
+      results = await geocodeSingleGoogle({
+        address: `${cleanQuery || query}, Lima, Peru`,
+        bounds: { north: -12.100, south: -12.130, east: -76.995, west: -77.035 },
+        componentRestrictions: { country: 'PE' }
+      });
+    }
+
+    if (results && results.length > 0) {
+      googleGeocodeCache.set(cacheKey, results);
+      return results;
+    }
+    return null;
   }
 
   // ─── GESTIÓN DE SESIONES DE GOOGLE PLACES (Ahorro de hasta 85% de tokens) ───
   let currentAutocompleteSessionToken = null;
 
-  function getOrCreateSessionToken() {
-    if (!currentAutocompleteSessionToken && window.google?.maps?.places?.AutocompleteSessionToken) {
-      currentAutocompleteSessionToken = new google.maps.places.AutocompleteSessionToken();
+  async function getGooglePlacesLibrary() {
+    if (GOOGLE_API_DISABLED) return null;
+    if (!window.google?.maps?.importLibrary) return null;
+    return window.google.maps.importLibrary('places');
+  }
+
+  async function getOrCreateSessionToken() {
+    const placesLibrary = await getGooglePlacesLibrary();
+    if (!currentAutocompleteSessionToken && placesLibrary?.AutocompleteSessionToken) {
+      currentAutocompleteSessionToken = new placesLibrary.AutocompleteSessionToken();
     }
     return currentAutocompleteSessionToken;
   }
@@ -1840,75 +1932,130 @@ document.addEventListener('DOMContentLoaded', () => {
    * Google Places Autocomplete con Session Tokens oficiales.
    * Agrupa todas las teclas en una sola transacción cobrada.
    */
-  function getGooglePlacePredictions(query) {
-    return new Promise((resolve) => {
-      initGoogleMapsServices();
-      if (!googleAutocompleteService) {
-        console.warn('Google AutocompleteService not available');
-        return resolve([]);
+  async function getGooglePlacePredictions(query) {
+    if (GOOGLE_API_DISABLED) return [];
+    const cleanQ = cleanAddressForSearch(query);
+    const inputStr = cleanQ.toLowerCase().includes('surquillo') ? cleanQ : `${cleanQ}, Surquillo`;
+
+    // API actual de Places: devuelve predicciones y permite recuperar la ubicación del mismo lugar.
+    try {
+      const placesLibrary = await getGooglePlacesLibrary();
+      if (placesLibrary?.AutocompleteSuggestion) {
+        const request = {
+          input: inputStr,
+          includedRegionCodes: ['pe'],
+          language: 'es',
+          location: { lat: -12.1150, lng: -77.0160 },
+          radius: 3500,
+          sessionToken: await getOrCreateSessionToken()
+        };
+        const response = await placesLibrary.AutocompleteSuggestion.fetchAutocompleteSuggestions(request);
+        const predictions = (response?.suggestions || [])
+          .map(suggestion => suggestion.placePrediction)
+          .filter(Boolean)
+          .map(placePrediction => ({
+            place_id: placePrediction.placeId,
+            description: placePrediction.text.toString(),
+            placePrediction
+          }));
+        if (predictions.length) return predictions;
       }
+    } catch (error) {
+      console.warn('Google Places Autocomplete (New) error:', error);
+    }
 
-      const cleanQ = cleanAddressForSearch(query);
-      const inputStr = cleanQ.toLowerCase().includes('surquillo') ? cleanQ : `${cleanQ}, Surquillo`;
-      const sessionToken = getOrCreateSessionToken();
-
+    // Compatibilidad para proyectos de Google que aún tengan habilitada la API clásica.
+    initGoogleMapsServices();
+    if (!googleAutocompleteService) return [];
+    try {
+      const sessionToken = await getOrCreateSessionToken();
       const request = {
         input: inputStr,
         componentRestrictions: { country: 'pe' },
         locationBias: {
           center: { lat: -12.1150, lng: -77.0160 },
           radius: 3500
-        }
+        },
+        sessionToken
       };
-
-      if (sessionToken) {
-        request.sessionToken = sessionToken;
-      }
-
-      googleAutocompleteService.getPlacePredictions(request, (predictions, status) => {
-        if (status === google.maps.places.PlacesServiceStatus.OK && predictions) {
-          resolve(predictions);
-        } else {
-          resolve([]);
-        }
+      const legacyPredictions = await new Promise(resolve => {
+        googleAutocompleteService.getPlacePredictions(request, (predictions, status) => {
+          if (status !== 'OK' && status !== 'ZERO_RESULTS') {
+            console.warn('Google Places Autocomplete status:', status);
+          }
+          resolve(status === 'OK' ? predictions || [] : []);
+        });
       });
-    });
+      return legacyPredictions;
+    } catch (error) {
+      console.warn('Google Places Autocomplete (Legacy) error:', error);
+      return [];
+    }
   }
 
   /**
-   * Dado un place_id de Google, obtener coordenadas exactas via Geocoder.
+   * Resolver las coordenadas del place_id directamente desde Google Places.
    */
-  function geocodePlaceId(placeId) {
-    return new Promise((resolve) => {
-      const geocoder = getGoogleGeocoder();
-      if (!geocoder) return resolve(null);
+  async function geocodePlaceId(predictionOrPlaceId) {
+    if (GOOGLE_API_DISABLED) return null;
+    const placeId = typeof predictionOrPlaceId === 'string'
+      ? predictionOrPlaceId
+      : predictionOrPlaceId?.place_id || predictionOrPlaceId?.placePrediction?.placeId;
+    if (!placeId) return null;
 
-      geocoder.geocode({ placeId }, (results, status) => {
-        if (status === 'OK' && results && results.length > 0) {
-          const loc = results[0].geometry.location;
-          const lat = typeof loc.lat === 'function' ? loc.lat() : loc.lat;
-          const lng = typeof loc.lng === 'function' ? loc.lng() : loc.lng;
-
-          const addrParts = results[0].address_components || [];
-          const streetComp = addrParts.find(c => c.types.includes('route'));
-          const numComp = addrParts.find(c => c.types.includes('street_number'));
-
-          let address = '';
-          if (streetComp && numComp) {
-            address = `${streetComp.long_name} ${numComp.long_name}`;
-          } else if (streetComp) {
-            address = streetComp.long_name;
-          } else {
-            address = results[0].formatted_address.split(',')[0];
-          }
-          address = cleanSpanishStreetName(address);
-
-          resolve({ lat, lng, address });
-        } else {
-          resolve(null);
+    try {
+      const placesLibrary = await getGooglePlacesLibrary();
+      if (placesLibrary?.Place) {
+        const place = predictionOrPlaceId?.placePrediction?.toPlace
+          ? predictionOrPlaceId.placePrediction.toPlace()
+          : new placesLibrary.Place({ id: placeId });
+        await place.fetchFields({ fields: ['location', 'formattedAddress', 'displayName'] });
+        if (place.location) {
+          const lat = typeof place.location.lat === 'function' ? place.location.lat() : place.location.lat;
+          const lng = typeof place.location.lng === 'function' ? place.location.lng() : place.location.lng;
+          resetSessionToken();
+          return { lat, lng, address: place.formattedAddress || place.displayName || '' };
         }
-      });
-    });
+      }
+    } catch (error) {
+      console.warn('Google Place Details (New) error:', error);
+    }
+
+    // Place Details clásico como respaldo, sin depender del servicio de Geocoding.
+    try {
+      if (window.google?.maps?.places?.PlacesService) {
+        if (!googlePlacesService) {
+          googlePlacesService = new google.maps.places.PlacesService(document.createElement('div'));
+        }
+        const placeResult = await new Promise(resolve => {
+          googlePlacesService.getDetails({
+            placeId,
+            fields: ['geometry', 'formatted_address', 'name']
+          }, (result, status) => {
+            if (status !== 'OK') console.warn('Google Place Details (Legacy) status:', status);
+            resolve(status === 'OK' ? result : null);
+          });
+        });
+        const location = placeResult?.geometry?.location;
+        if (location) {
+          const lat = typeof location.lat === 'function' ? location.lat() : location.lat;
+          const lng = typeof location.lng === 'function' ? location.lng() : location.lng;
+          resetSessionToken();
+          return { lat, lng, address: placeResult.formatted_address || placeResult.name || '' };
+        }
+      }
+    } catch (error) {
+      console.warn('Google Place Details (Legacy) error:', error);
+    }
+
+    // Último respaldo: resolver el mismo place_id con el Geocoder oficial de Google.
+    const results = await geocodeSingleGoogle({ placeId });
+    const location = results?.[0]?.geometry?.location;
+    if (!location) return null;
+    const lat = typeof location.lat === 'function' ? location.lat() : location.lat;
+    const lng = typeof location.lng === 'function' ? location.lng() : location.lng;
+    resetSessionToken();
+    return { lat, lng, address: results[0].formatted_address || '' };
   }
 
   async function handleSearch() {
@@ -1918,14 +2065,6 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    // 0. CAPA 0: Caché local persistente (0ms) — solo direcciones verificadas por Google
-    const cached = lookupCache(rawQuery);
-    if (cached) {
-      selectSuggestionObject(cached);
-      return;
-    }
-
-    const userNum = extractHouseNumber(rawQuery);
     searchBtn?.classList.add('loading');
     hideSuggestions();
 
@@ -1934,100 +2073,27 @@ document.addEventListener('DOMContentLoaded', () => {
     let foundAddress = rawQuery;
 
     try {
-      // 1. PRIMARY STRATEGY: Google Geocoding API (Máxima Precisión Oficial)
+      // Buscar directamente con Google Geocoding, habilitado para esta clave de API.
       try {
-        const gResults = await geocodeWithGoogle(rawQuery, 'Surquillo');
-        if (gResults && gResults.length > 0) {
-          for (const best of gResults) {
-            const gLat = typeof best.geometry.location.lat === 'function' ? best.geometry.location.lat() : best.geometry.location.lat;
-            const gLng = typeof best.geometry.location.lng === 'function' ? best.geometry.location.lng() : best.geometry.location.lng;
-            const matchedSector = findSectorForPoint(gLat, gLng);
-            if (matchedSector) {
-              lat = gLat;
-              lng = gLng;
-              const addrParts = best.address_components || [];
-              const streetComp = addrParts.find(c => c.types.includes('route'));
-              const numComp = addrParts.find(c => c.types.includes('street_number'));
-              if (streetComp && numComp) {
-                foundAddress = `${streetComp.long_name} ${numComp.long_name}`;
-              } else if (streetComp) {
-                foundAddress = userNum ? `${streetComp.long_name} ${userNum}` : streetComp.long_name;
-              } else {
-                foundAddress = best.formatted_address.split(',')[0];
-              }
-              foundAddress = cleanSpanishStreetName(foundAddress);
-              cacheAddress(rawQuery, lat, lng, foundAddress, matchedSector.id);
-              break;
-            }
-          }
+        const results = await geocodeWithGoogle(rawQuery, 'Surquillo');
+        const result = results?.[0];
+        if (result?.geometry?.location) {
+          const location = result.geometry.location;
+          lat = typeof location.lat === 'function' ? location.lat() : location.lat;
+          lng = typeof location.lng === 'function' ? location.lng() : location.lng;
+          foundAddress = result.formatted_address || rawQuery;
         }
       } catch (e) {
-        console.warn('Google Geocoding search error:', e);
+        console.warn('Google Geocoder search error:', e);
       }
 
-      // 2. FALLBACK: GeoPerú (GEOIDEP oficial del Estado Peruano - 100% Gratuito)
-      if (lat === null) {
-        try {
-          const geoResult = await searchGeoPeru(rawQuery, 'Surquillo');
-          if (geoResult) {
-            const matchedSector = findSectorForPoint(geoResult.lat, geoResult.lng);
-            if (matchedSector) {
-              lat = geoResult.lat;
-              lng = geoResult.lng;
-              foundAddress = geoResult.address;
-            }
-          }
-        } catch (e) {
-          console.warn('GeoPerú search error:', e);
-        }
-      }
-
-      // 3. FALLBACK: Photon (Komoot OSM - Búsqueda Inteligente de Cuadra y Número)
-      if (lat === null) {
-        try {
-          const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(rawQuery + ' Surquillo Lima')}&lat=-12.1128&lon=-77.0228&limit=10`;
-          const res = await fetch(photonUrl);
-          if (res.ok) {
-            const json = await res.json();
-            if (json?.features && json.features.length > 0) {
-              const bestFeature = pickBestFeatureForStreet(json.features, userNum);
-              lng = bestFeature.geometry.coordinates[0];
-              lat = bestFeature.geometry.coordinates[1];
-              const p = bestFeature.properties;
-              const street = cleanSpanishStreetName(p.street || p.name || '');
-              const num = p.housenumber || userNum || '';
-              if (street && num) foundAddress = `${street} ${num}`;
-              else if (street) foundAddress = street;
-              else if (p.name) foundAddress = cleanSpanishStreetName(p.name);
-            }
-          }
-        } catch (e) {
-          console.warn('Photon search error:', e);
-        }
-      }
-
-      // 4. ÚLTIMO FALLBACK: Nominatim
-      if (lat === null) {
-        try {
-          const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(rawQuery + ', Surquillo, Lima, Peru')}&limit=5&addressdetails=1`;
-          const response = await fetch(url);
-          if (response.ok) {
-            const data = await response.json();
-            if (data && data.length > 0) {
-              lat = parseFloat(data[0].lat);
-              lng = parseFloat(data[0].lon);
-              let addr = formatAddressPeruvian(data[0].display_name);
-              if (userNum && !addr.match(/\b\d+\b/)) addr = `${addr} ${userNum}`;
-              foundAddress = addr;
-            }
-          }
-        } catch (err) {
-          console.error('Nominatim search error:', err);
-        }
+      if (GOOGLE_API_DISABLED) {
+        showToast('Servicio de Google Maps desactivado temporalmente (proyecto en pausa).', 'error');
+        return;
       }
 
       if (lat === null || lng === null) {
-        showToast('No se encontraron resultados para esta dirección', 'error');
+        showToast('Google Geocoding no encontró la dirección. Revisa el nombre y la configuración de la API.', 'error');
         return;
       }
 
@@ -2038,7 +2104,7 @@ document.addEventListener('DOMContentLoaded', () => {
         map.removeLayer(searchMarker);
       }
 
-      searchMarker = L.marker([lat, lng]).addTo(map);
+      searchMarker = createSearchResultMarker(lat, lng);
 
       if (foundSector) {
         const subInfo = foundSubsector
@@ -2080,7 +2146,7 @@ document.addEventListener('DOMContentLoaded', () => {
   searchBtn?.addEventListener('click', handleSearch);
 
   // ──────────────────────────────────────────────────────────────────────────
-  // 12A. AUTOCOMPLETE SUGGESTIONS DROPDOWN (GOOGLE PLACES + PHOTON)
+  // 12A. AUTOCOMPLETE SUGGESTIONS DROPDOWN (GOOGLE PLACES)
   // ──────────────────────────────────────────────────────────────────────────
 
   const suggestionsEl = document.getElementById('search-suggestions');
@@ -2096,7 +2162,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
   }
 
-  /** Fetch suggestions using Google Geocoding (Primary) with GeoPerú and Photon fallbacks */
+  /** Fetch Google Places suggestions and retain their resolved coordinates. */
   async function fetchSuggestions(query) {
     if (!query || query.trim().length < 3) {
       hideSuggestions();
@@ -2104,34 +2170,22 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     const cleanQuery = query.trim();
-    const userNum = extractHouseNumber(cleanQuery);
     currentSuggestions = [];
 
-    // 0. INSTANT LOOKUP: Persistent localStorage cache (0ms, no internet needed)
-    const cached = lookupCache(cleanQuery);
-    if (cached) {
-      currentSuggestions = [cached];
-      renderSuggestions();
-      return;
-    }
-
-    // 1. PRIMARY STRATEGY: Google Places Autocomplete (100% Oficial de Google)
     try {
       const predictions = await getGooglePlacePredictions(cleanQuery);
       if (predictions && predictions.length > 0) {
         const topPreds = predictions.slice(0, 5);
         const resolvedList = await Promise.all(topPreds.map(async (p) => {
-          const res = await geocodePlaceId(p.place_id);
+          const res = await geocodePlaceId(p);
           if (res) {
             const sector = findSectorForPoint(res.lat, res.lng);
-            if (sector) {
-              return {
-                lat: res.lat,
-                lng: res.lng,
-                address: res.address || p.description.split(',')[0],
-                sector: sector
-              };
-            }
+            return {
+              lat: res.lat,
+              lng: res.lng,
+              address: p.description || res.address,
+              sector
+            };
           }
           return null;
         }));
@@ -2145,7 +2199,6 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!seenKeys.has(k)) {
               seenKeys.add(k);
               currentSuggestions.push(item);
-              cacheAddress(cleanQuery, item.lat, item.lng, item.address, item.sector.id);
             }
           }
           if (currentSuggestions.length > 0) {
@@ -2156,223 +2209,6 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     } catch (e) {
       console.warn('Google Places Autocomplete error:', e);
-    }
-
-    // 1. PRIMARY STRATEGY: Google Geocoding (Máxima precisión para transportistas)
-    try {
-      const gResults = await geocodeWithGoogle(cleanQuery, 'Surquillo');
-      if (gResults && gResults.length > 0) {
-        const seenAddresses = new Set();
-        const suggestionsList = [];
-
-        for (const item of gResults) {
-          const lat = typeof item.geometry.location.lat === 'function' ? item.geometry.location.lat() : item.geometry.location.lat;
-          const lng = typeof item.geometry.location.lng === 'function' ? item.geometry.location.lng() : item.geometry.location.lng;
-
-          const addrParts = item.address_components || [];
-          const streetComp = addrParts.find(c => c.types.includes('route'));
-          const numComp = addrParts.find(c => c.types.includes('street_number'));
-
-          let address = '';
-          if (streetComp && numComp) {
-            address = `${streetComp.long_name} ${numComp.long_name}`;
-          } else if (streetComp) {
-            address = userNum ? `${streetComp.long_name} ${userNum}` : streetComp.long_name;
-          } else if (item.formatted_address) {
-            address = item.formatted_address.split(',')[0];
-          } else {
-            address = cleanQuery;
-          }
-
-          address = cleanSpanishStreetName(address);
-          const normKey = address.toLowerCase();
-          if (seenAddresses.has(normKey)) continue;
-          seenAddresses.add(normKey);
-
-          const sector = findSectorForPoint(lat, lng);
-          if (sector) {
-            suggestionsList.push({ lat, lng, address, sector });
-            cacheAddress(cleanQuery, lat, lng, address, sector.id);
-          }
-        }
-
-        if (suggestionsList.length > 0) {
-          currentSuggestions = suggestionsList;
-          renderSuggestions();
-          return;
-        }
-      }
-    } catch (e) {
-      console.warn('Google autocomplete suggestions error:', e);
-    }
-
-    // 2. FALLBACK STRATEGY: GeoPerú (GEOIDEP Autocomplete)
-    try {
-      const geoUrl = `https://www.geoidep.gob.pe/geoapify?q=${encodeURIComponent(query + ' Surquillo')}`;
-      const res = await fetch(geoUrl);
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.features && data.features.length > 0) {
-          const valid = data.features.filter(f => {
-            const type = f.properties?.result_type;
-            return type !== 'city' && type !== 'administrative' && type !== 'county';
-          });
-          if (valid.length > 0) {
-            // Si el usuario especificó número, priorizar coincidencia exacta
-            if (userNum) {
-              valid.sort((a, b) => {
-                const aNum = (a.properties?.housenumber == userNum || a.properties?.address_line1?.includes(userNum)) ? 3 : (a.properties?.result_type === 'building' ? 2 : 0);
-                const bNum = (b.properties?.housenumber == userNum || b.properties?.address_line1?.includes(userNum)) ? 3 : (b.properties?.result_type === 'building' ? 2 : 0);
-                return bNum - aNum;
-              });
-            }
-
-            const seenAddresses = new Set();
-            const suggestionsList = [];
-            const hasExactBuilding = userNum && valid.some(f => f.properties?.housenumber == userNum || f.properties?.result_type === 'building');
-
-            for (const f of valid) {
-              const lng = f.geometry.coordinates[0];
-              const lat = f.geometry.coordinates[1];
-              const p = f.properties;
-
-              // Si ya tenemos el inmueble exacto, no mostrar tramos de calle genéricos con el número pegado
-              if (hasExactBuilding && p.housenumber != userNum && p.result_type !== 'building') {
-                continue;
-              }
-
-              let address = cleanSpanishStreetName(p.address_line1 || p.street || p.name || '');
-              if (userNum && !address.match(/\b\d+\b/)) address += ` ${userNum}`;
-
-              const normKey = address.toLowerCase();
-              if (seenAddresses.has(normKey)) continue;
-              seenAddresses.add(normKey);
-
-              const sector = findSectorForPoint(lat, lng);
-              if (sector) {
-                suggestionsList.push({ lat, lng, address, sector });
-              }
-            }
-
-            currentSuggestions = suggestionsList;
-            if (currentSuggestions.length > 0) {
-              renderSuggestions();
-              return;
-            }
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('GeoPerú suggestions failed:', e);
-    }
-
-    // 2. Secondary Strategy: Photon Autocomplete (Inteligente y sin duplicados de número)
-    try {
-      const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(query + ' Surquillo')}&lat=-12.1128&lon=-77.0228&limit=10`;
-      const res = await fetch(photonUrl);
-      if (res.ok) {
-        const data = await res.json();
-        if (data?.features && data.features.length > 0) {
-          const suggestionsList = [];
-          const seenKeys = new Set();
-
-          // Si el usuario especificó número exacto y existe un inmueble con ese número exacto
-          const exactFeatures = userNum ? data.features.filter(f => f.properties?.housenumber == userNum) : [];
-
-          if (exactFeatures.length > 0) {
-            for (const f of exactFeatures) {
-              const lng = f.geometry.coordinates[0];
-              const lat = f.geometry.coordinates[1];
-              const p = f.properties;
-              const street = cleanSpanishStreetName(p.street || p.name || '');
-              const address = `${street} ${userNum}`;
-              const normKey = address.toLowerCase();
-              if (seenKeys.has(normKey)) continue;
-              seenKeys.add(normKey);
-              const sector = findSectorForPoint(lat, lng);
-              suggestionsList.push({ lat, lng, address, sector });
-            }
-          } else if (userNum) {
-            // Agrupar tramos de la misma calle para no generar múltiples opciones con el mismo número
-            const groups = new Map();
-            for (const f of data.features) {
-              const p = f.properties;
-              const street = cleanSpanishStreetName(p.street || p.name || '');
-              if (!street) continue;
-              // Si el usuario no escribió "auxiliar", no mezclar vías auxiliares
-              const isAux = street.toLowerCase().startsWith('auxiliar');
-              const queryHasAux = query.toLowerCase().includes('auxiliar');
-              if (isAux && !queryHasAux) continue;
-
-              const normKey = street.toLowerCase();
-              if (!groups.has(normKey)) groups.set(normKey, []);
-              groups.get(normKey).push(f);
-            }
-
-            for (const [streetKey, feats] of groups.entries()) {
-              const best = pickBestFeatureForStreet(feats, userNum);
-              if (!best) continue;
-              const lng = best.geometry.coordinates[0];
-              const lat = best.geometry.coordinates[1];
-              const streetName = cleanSpanishStreetName(best.properties.street || best.properties.name || streetKey);
-              const address = `${streetName} ${userNum}`;
-              const normKey = address.toLowerCase();
-              if (seenKeys.has(normKey)) continue;
-              seenKeys.add(normKey);
-              const sector = findSectorForPoint(lat, lng);
-              suggestionsList.push({ lat, lng, address, sector });
-            }
-          } else {
-            // Búsqueda sin número: sugerir nombres únicos de calles
-            for (const f of data.features) {
-              const lng = f.geometry.coordinates[0];
-              const lat = f.geometry.coordinates[1];
-              const p = f.properties;
-              const street = cleanSpanishStreetName(p.street || p.name || '');
-              if (!street) continue;
-              const normKey = street.toLowerCase();
-              if (seenKeys.has(normKey)) continue;
-              seenKeys.add(normKey);
-              const sector = findSectorForPoint(lat, lng);
-              suggestionsList.push({ lat, lng, address: street, sector });
-            }
-          }
-
-          currentSuggestions = suggestionsList;
-          if (currentSuggestions.length > 0) {
-            renderSuggestions();
-            return;
-          }
-        }
-      }
-    } catch (e) {
-      console.warn('Photon suggestions failed:', e);
-    }
-
-    // 2. Secondary Fallback: Nominatim
-    try {
-      const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query + ', Surquillo, Lima, Peru')}&limit=5&addressdetails=1`;
-      const response = await fetch(url);
-      if (response.ok) {
-        const data = await response.json();
-        if (data && data.length > 0) {
-          currentSuggestions = data.map(item => {
-            const lat = parseFloat(item.lat);
-            const lng = parseFloat(item.lon);
-            let address = formatAddressPeruvian(item.display_name);
-            if (userNum && !address.match(/\b\d+\b/)) address = `${address} ${userNum}`;
-            const sector = findSectorForPoint(lat, lng);
-            return { lat, lng, address, sector };
-          });
-          
-          if (currentSuggestions.length > 0) {
-            renderSuggestions();
-            return;
-          }
-        }
-      }
-    } catch (err) {
-      console.log('Suggestions fetch error:', err);
     }
 
     hideSuggestions();
@@ -2456,7 +2292,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // Place marker and fly to location
     if (searchMarker) map.removeLayer(searchMarker);
 
-    searchMarker = L.marker([s.lat, s.lng]).addTo(map);
+    searchMarker = createSearchResultMarker(s.lat, s.lng);
 
     if (s.sector) {
       const foundSubsector = findSubsectorForPoint(s.lat, s.lng);

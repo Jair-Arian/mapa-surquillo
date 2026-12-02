@@ -697,8 +697,40 @@ document.addEventListener('DOMContentLoaded', () => {
     return inside;
   }
 
-  function findSectorForPoint(lat, lng) {
-    return SECTORS.find(s => isPointInPolygon([lat, lng], s.polygon)) || null;
+  function distToSegmentSquared(p, v, w) {
+    const l2 = (v[0] - w[0])**2 + (v[1] - w[1])**2;
+    if (l2 === 0) return (p[0] - v[0])**2 + (p[1] - v[1])**2;
+    let t = ((p[0] - v[0]) * (w[0] - v[0]) + (p[1] - v[1]) * (w[1] - v[1])) / l2;
+    t = Math.max(0, Math.min(1, t));
+    return (p[0] - (v[0] + t * (w[0] - v[0])))**2 + (p[1] - (v[1] + t * (w[1] - v[1])))**2;
+  }
+
+  function distToPolygon(pt, poly) {
+    let minDist = Infinity;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const d = distToSegmentSquared(pt, poly[i], poly[j]);
+      if (d < minDist) minDist = d;
+    }
+    return Math.sqrt(minDist);
+  }
+
+  function findSectorForPoint(lat, lng, bufferMeters = 40) {
+    const exact = SECTORS.find(s => isPointInPolygon([lat, lng], s.polygon));
+    if (exact) return exact;
+
+    const bufferDeg = bufferMeters / 111000;
+    let closestSector = null;
+    let minDist = Infinity;
+    for (const s of SECTORS) {
+      if (s.polygon) {
+        const d = distToPolygon([lat, lng], s.polygon);
+        if (d <= bufferDeg && d < minDist) {
+          minDist = d;
+          closestSector = s;
+        }
+      }
+    }
+    return closestSector;
   }
 
   /**
@@ -1572,41 +1604,72 @@ document.addEventListener('DOMContentLoaded', () => {
   // ─── MOTOR GOOGLE GEOCODING (SDK OFICIAL + CACHÉ DE MEMORIA ANTI-CUOTA) ───
   const googleGeocodeCache = new Map();
 
+  const GOOGLE_API_DISABLED = true;
+
   function getGoogleGeocoder() {
+    if (GOOGLE_API_DISABLED) return null;
     if (!googleGeocoder && window.google && window.google.maps && window.google.maps.Geocoder) {
       googleGeocoder = new google.maps.Geocoder();
     }
     return googleGeocoder;
   }
 
-  function geocodeWithGoogle(query, district) {
+  function geocodeSingleGoogle(req) {
+    if (GOOGLE_API_DISABLED) return Promise.resolve(null);
     return new Promise((resolve) => {
-      const fullQuery = `${query}, ${district}, Lima, Peru`;
-      const cacheKey = fullQuery.toLowerCase().trim();
-      if (googleGeocodeCache.has(cacheKey)) {
-        return resolve(googleGeocodeCache.get(cacheKey));
-      }
-
       const geocoder = getGoogleGeocoder();
-      if (!geocoder) {
-        return resolve(null);
-      }
-
-      geocoder.geocode({
-        address: fullQuery,
-        componentRestrictions: { country: 'PE' }
-      }, (results, status) => {
+      if (!geocoder) return resolve(null);
+      geocoder.geocode(req, (results, status) => {
         if (status === 'OK' && results && results.length > 0) {
-          googleGeocodeCache.set(cacheKey, results);
           resolve(results);
         } else {
-          if (status !== 'ZERO_RESULTS') {
-            console.warn('Google Geocode status:', status);
-          }
           resolve(null);
         }
       });
     });
+  }
+
+  async function geocodeWithGoogle(query, district) {
+    if (GOOGLE_API_DISABLED) return null;
+    const cacheKey = `${query.toLowerCase().trim()}, ${district.toLowerCase().trim()}`;
+    if (googleGeocodeCache.has(cacheKey)) {
+      return googleGeocodeCache.get(cacheKey);
+    }
+
+    const cleanQuery = typeof cleanAddressForSearch === 'function' ? cleanAddressForSearch(query) : query;
+
+    // Intento 1: Dirección completa con distrito
+    let results = await geocodeSingleGoogle({
+      address: `${query}, ${district}, Lima, Peru`,
+      componentRestrictions: { country: 'PE' }
+    });
+
+    // Intento 2: Dirección limpia (sin dpto/piso) con distrito
+    if ((!results || results.length === 0) && cleanQuery && cleanQuery !== query) {
+      results = await geocodeSingleGoogle({
+        address: `${cleanQuery}, ${district}, Lima, Peru`,
+        componentRestrictions: { country: 'PE' }
+      });
+    }
+
+    // Intento 3: Búsqueda en Lima con sesgo espacial hacia Surquillo
+    if (!results || results.length === 0) {
+      const surquilloBounds = (window.google && window.google.maps) ? new google.maps.LatLngBounds(
+        new google.maps.LatLng(-12.130, -77.035),
+        new google.maps.LatLng(-12.100, -76.995)
+      ) : null;
+      results = await geocodeSingleGoogle({
+        address: `${cleanQuery || query}, Lima, Peru`,
+        bounds: surquilloBounds,
+        componentRestrictions: { country: 'PE' }
+      });
+    }
+
+    if (results && results.length > 0) {
+      googleGeocodeCache.set(cacheKey, results);
+      return results;
+    }
+    return null;
   }
 
   async function handleSearch() {
@@ -1625,10 +1688,11 @@ document.addEventListener('DOMContentLoaded', () => {
     let foundAddress = rawQuery;
 
     try {
-      // 1. PRIMARY STRATEGY: Google Geocoding API (Máxima Precisión Oficial)
+      // 1. PRIMARY STRATEGY: Google Geocoding API (Máxima Precisión Oficial 100% Google Maps)
       try {
         const gResults = await geocodeWithGoogle(rawQuery, 'Surquillo');
-        if (gResults && gResults.length > 0) {
+        if (gResults && Array.isArray(gResults) && gResults.length > 0) {
+          let outsideResult = null;
           for (const best of gResults) {
             const gLat = typeof best.geometry.location.lat === 'function' ? best.geometry.location.lat() : best.geometry.location.lat;
             const gLng = typeof best.geometry.location.lng === 'function' ? best.geometry.location.lng() : best.geometry.location.lng;
@@ -1648,7 +1712,26 @@ document.addEventListener('DOMContentLoaded', () => {
               }
               foundAddress = cleanSpanishStreetName(foundAddress);
               break;
+            } else if (!outsideResult) {
+              outsideResult = best;
             }
+          }
+
+          // Si Google encontró la dirección pero está fuera de los límites de Surquillo
+          if (lat === null && outsideResult) {
+            const loc = outsideResult.geometry.location;
+            const oLat = typeof loc.lat === 'function' ? loc.lat() : loc.lat;
+            const oLng = typeof loc.lng === 'function' ? loc.lng() : loc.lng;
+            const fmt = outsideResult.formatted_address || '';
+            const districtFound = fmt.split(',')[1]?.trim() || 'otro distrito';
+
+            if (searchMarker) map.removeLayer(searchMarker);
+            searchMarker = L.marker([oLat, oLng]).addTo(map);
+            searchMarker.bindPopup(`<strong>${fmt.split(',')[0]}</strong><br><em>⚠️ Ubicación en ${districtFound} (fuera de Surquillo)</em>`).openPopup();
+            map.setView([oLat, oLng], 16);
+            showToast(`⚠️ Dirección en ${districtFound}, fuera de los 7 sectores de Surquillo.`, 'warning');
+            searchBtn?.classList.remove('loading');
+            return;
           }
         }
       } catch (e) {
@@ -1672,7 +1755,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
 
-      // 3. FALLBACK: Photon (Komoot OSM - Búsqueda Inteligente de Cuadra y Número)
+      // 3. FALLBACK: Photon (Solo si tiene numeración real, jamás inventar ubicación)
       if (lat === null) {
         try {
           const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(rawQuery + ' Surquillo Lima')}&lat=-12.1128&lon=-77.0228&limit=10`;
@@ -1680,15 +1763,21 @@ document.addEventListener('DOMContentLoaded', () => {
           if (res.ok) {
             const json = await res.json();
             if (json?.features && json.features.length > 0) {
-              const bestFeature = pickBestFeatureForStreet(json.features, userNum);
-              lng = bestFeature.geometry.coordinates[0];
-              lat = bestFeature.geometry.coordinates[1];
-              const p = bestFeature.properties;
-              const street = cleanSpanishStreetName(p.street || p.name || '');
-              const num = p.housenumber || userNum || '';
-              if (street && num) foundAddress = `${street} ${num}`;
-              else if (street) foundAddress = street;
-              else if (p.name) foundAddress = cleanSpanishStreetName(p.name);
+              const exactFeatures = userNum
+                ? json.features.filter(f => f.properties?.housenumber == userNum)
+                : json.features;
+
+              if (exactFeatures.length > 0) {
+                const bestFeature = exactFeatures[0];
+                lng = bestFeature.geometry.coordinates[0];
+                lat = bestFeature.geometry.coordinates[1];
+                const p = bestFeature.properties;
+                const street = cleanSpanishStreetName(p.street || p.name || '');
+                const num = p.housenumber || '';
+                if (street && num) foundAddress = `${street} ${num}`;
+                else if (street) foundAddress = street;
+                else if (p.name) foundAddress = cleanSpanishStreetName(p.name);
+              }
             }
           }
         } catch (e) {
